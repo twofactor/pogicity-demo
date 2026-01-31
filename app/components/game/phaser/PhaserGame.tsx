@@ -10,7 +10,7 @@ import {
 import Phaser from "phaser";
 import { MainScene, SceneEvents } from "./MainScene";
 import { createGameConfig } from "./gameConfig";
-import { GridCell, ToolType, Direction, Car } from "../types";
+import { GridCell, ToolType, Direction, Car, Character, CharacterType } from "../types";
 
 // Exposed methods for parent component
 export interface PhaserGameHandle {
@@ -25,6 +25,32 @@ export interface PhaserGameHandle {
   clearCars: () => void;
   shakeScreen: (axis?: "x" | "y", intensity?: number, duration?: number) => void;
   zoomAtPoint: (zoom: number, screenX: number, screenY: number) => void;
+  setActiveTile: (coord: { x: number; y: number } | null) => void;
+  setPreviewTiles: (
+    tiles: Array<{ x: number; y: number; label?: string }>
+  ) => void;
+  setPlayerToken: (coord: { x: number; y: number } | null) => void;
+  setPlayerFacing: (facing: "n" | "s" | "e" | "w") => void;
+  centerCameraOn: (coord: { x: number; y: number }) => void;
+  setEncounterMarkers: (
+    markers: Array<{ x: number; y: number; type: string; kind?: string }>
+  ) => void;
+  setStaticCharacters: (characters: Character[]) => void;
+  animatePassengerTransfers: (
+    transfers: Array<{
+      from: { x: number; y: number };
+      to: { x: number; y: number };
+      characterType: CharacterType;
+    }>
+  ) => void;
+  animatePlayerToken: (
+    path: Array<{ x: number; y: number }>,
+    options?: {
+      stepDuration?: number;
+      onComplete?: () => void;
+      onStep?: (coord: { x: number; y: number }, index: number) => void;
+    }
+  ) => void;
 }
 
 interface PhaserGameProps {
@@ -39,6 +65,7 @@ interface PhaserGameProps {
   onEraserDrag?: (tiles: Array<{ x: number; y: number }>) => void;
   onRoadDrag?: (segments: Array<{ x: number; y: number }>) => void;
   onZoomChange?: (zoom: number) => void;
+  onReady?: () => void;
   showPaths?: boolean;
   showStats?: boolean;
 }
@@ -57,6 +84,7 @@ const PhaserGame = forwardRef<PhaserGameHandle, PhaserGameProps>(
       onEraserDrag,
       onRoadDrag,
       onZoomChange,
+      onReady,
       showPaths = false,
       showStats = true,
     },
@@ -65,6 +93,7 @@ const PhaserGame = forwardRef<PhaserGameHandle, PhaserGameProps>(
     const containerRef = useRef<HTMLDivElement>(null);
     const gameRef = useRef<Phaser.Game | null>(null);
     const sceneRef = useRef<MainScene | null>(null);
+    const pendingGridRef = useRef<GridCell[][] | null>(null);
     // Track zoom value set via zoomAtPoint to skip re-centering in useEffect
     const zoomFromAtPoint = useRef<number | null>(null);
 
@@ -134,6 +163,73 @@ const PhaserGame = forwardRef<PhaserGameHandle, PhaserGameProps>(
             sceneRef.current.zoomAtPoint(zoom, screenX, screenY);
           }
         },
+        setActiveTile: (coord: { x: number; y: number } | null) => {
+          if (sceneRef.current) {
+            sceneRef.current.setActiveTile(coord);
+          }
+        },
+        setPreviewTiles: (
+          tiles: Array<{ x: number; y: number; label?: string }>
+        ) => {
+          if (sceneRef.current) {
+            sceneRef.current.setPreviewTiles(tiles);
+          }
+        },
+        setPlayerToken: (coord: { x: number; y: number } | null) => {
+          if (sceneRef.current) {
+            sceneRef.current.setPlayerToken(coord);
+          }
+        },
+        setPlayerFacing: (facing: "n" | "s" | "e" | "w") => {
+          if (sceneRef.current) {
+            sceneRef.current.setPlayerFacing(facing);
+          }
+        },
+        centerCameraOn: (coord: { x: number; y: number }) => {
+          if (sceneRef.current) {
+            sceneRef.current.centerCameraOn(coord);
+          }
+        },
+        setEncounterMarkers: (
+          markers: Array<{ x: number; y: number; type: string; kind?: string }>
+        ) => {
+          if (sceneRef.current) {
+            sceneRef.current.setEncounterMarkers(markers);
+          }
+        },
+        setStaticCharacters: (characters: Character[]) => {
+          if (sceneRef.current) {
+            sceneRef.current.setStaticCharacters(characters);
+          }
+        },
+        animatePassengerTransfers: (
+          transfers: Array<{
+            from: { x: number; y: number };
+            to: { x: number; y: number };
+            characterType: CharacterType;
+          }>
+        ) => {
+          if (sceneRef.current) {
+            sceneRef.current.animatePassengerTransfers(transfers);
+          }
+        },
+        animatePlayerToken: (
+          path: Array<{ x: number; y: number }>,
+          options?: {
+            stepDuration?: number;
+            onComplete?: () => void;
+            onStep?: (coord: { x: number; y: number }, index: number) => void;
+          }
+        ) => {
+          if (sceneRef.current) {
+            sceneRef.current.animatePlayerToken(
+              path,
+              options?.stepDuration,
+              options?.onComplete,
+              options?.onStep
+            );
+          }
+        },
       }),
       []
     );
@@ -165,6 +261,10 @@ const PhaserGame = forwardRef<PhaserGameHandle, PhaserGameProps>(
         scene.events.on("zoomChanged", (newZoom: number) => {
           onZoomChange?.(newZoom);
         });
+        if (pendingGridRef.current) {
+          scene.updateGrid(pendingGridRef.current);
+        }
+        onReady?.();
       });
 
       return () => {
@@ -176,6 +276,7 @@ const PhaserGame = forwardRef<PhaserGameHandle, PhaserGameProps>(
 
     // Update grid when it changes (differential update in scene)
     useEffect(() => {
+      pendingGridRef.current = grid;
       if (sceneRef.current && grid.length > 0) {
         sceneRef.current.updateGrid(grid);
       }
@@ -264,3 +365,5 @@ const PhaserGame = forwardRef<PhaserGameHandle, PhaserGameProps>(
 );
 
 export default PhaserGame;
+
+

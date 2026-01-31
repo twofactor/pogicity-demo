@@ -194,21 +194,176 @@ export function getSegmentType(connections: number): RoadSegmentType {
 // Generate the 4x4 tile pattern for a road segment
 // Returns array of { dx, dy, type } for each tile relative to segment origin
 export function generateRoadPattern(
-  segmentType: RoadSegmentType
+  segmentType: RoadSegmentType,
+  laneWidth: 1 | 2 = 2
 ): Array<{ dx: number; dy: number; type: TileType }> {
   const pattern: Array<{ dx: number; dy: number; type: TileType }> = [];
 
   // Helper to determine if a position should be asphalt based on segment type
-  // Road layout:
+  // Road layout (laneWidth = 2):
   // - For Horizontal: rows 0,3 = sidewalk, rows 1,2 = asphalt
   // - For Vertical: cols 0,3 = sidewalk, cols 1,2 = asphalt
   // - For Intersection: center 2x2 = asphalt, corners = sidewalk, edges = asphalt connecting
   // - For corners/tees: blend based on connections
+  if (laneWidth === 1) {
+    const centerIndex = Math.floor((ROAD_SEGMENT_SIZE - 1) / 2);
+    const asphalt = new Set<string>();
+
+    const markAsphalt = (dx: number, dy: number) => {
+      asphalt.add(`${dx},${dy}`);
+    };
+
+    for (let dy = 0; dy < ROAD_SEGMENT_SIZE; dy++) {
+      for (let dx = 0; dx < ROAD_SEGMENT_SIZE; dx++) {
+        const isCenterX = dx === centerIndex;
+        const isCenterY = dy === centerIndex;
+        let isAsphalt = false;
+
+        switch (segmentType) {
+          case RoadSegmentType.Isolated:
+            if (isCenterX && isCenterY) {
+              isAsphalt = true;
+            }
+            break;
+
+          case RoadSegmentType.Horizontal:
+            if (isCenterY) {
+              isAsphalt = true;
+            }
+            break;
+
+          case RoadSegmentType.Vertical:
+            if (isCenterX) {
+              isAsphalt = true;
+            }
+            break;
+
+          case RoadSegmentType.Intersection:
+            if (isCenterX || isCenterY) {
+              isAsphalt = true;
+            }
+            break;
+
+          case RoadSegmentType.DeadEndNorth:
+            if (isCenterX && dy <= centerIndex) {
+              isAsphalt = true;
+            }
+            break;
+
+          case RoadSegmentType.DeadEndSouth:
+            if (isCenterX && dy >= centerIndex) {
+              isAsphalt = true;
+            }
+            break;
+
+          case RoadSegmentType.DeadEndEast:
+            if (isCenterY && dx >= centerIndex) {
+              isAsphalt = true;
+            }
+            break;
+
+          case RoadSegmentType.DeadEndWest:
+            if (isCenterY && dx <= centerIndex) {
+              isAsphalt = true;
+            }
+            break;
+
+          case RoadSegmentType.CornerNE:
+            if ((isCenterX && dy <= centerIndex) || (isCenterY && dx >= centerIndex)) {
+              isAsphalt = true;
+            }
+            break;
+
+          case RoadSegmentType.CornerNW:
+            if ((isCenterX && dy <= centerIndex) || (isCenterY && dx <= centerIndex)) {
+              isAsphalt = true;
+            }
+            break;
+
+          case RoadSegmentType.CornerSE:
+            if ((isCenterX && dy >= centerIndex) || (isCenterY && dx >= centerIndex)) {
+              isAsphalt = true;
+            }
+            break;
+
+          case RoadSegmentType.CornerSW:
+            if ((isCenterX && dy >= centerIndex) || (isCenterY && dx <= centerIndex)) {
+              isAsphalt = true;
+            }
+            break;
+
+          case RoadSegmentType.TeeNorth:
+            if ((isCenterX && dy <= centerIndex) || isCenterY) {
+              isAsphalt = true;
+            }
+            break;
+
+          case RoadSegmentType.TeeSouth:
+            if ((isCenterX && dy >= centerIndex) || isCenterY) {
+              isAsphalt = true;
+            }
+            break;
+
+          case RoadSegmentType.TeeEast:
+            if ((isCenterY && dx >= centerIndex) || isCenterX) {
+              isAsphalt = true;
+            }
+            break;
+
+          case RoadSegmentType.TeeWest:
+            if ((isCenterY && dx <= centerIndex) || isCenterX) {
+              isAsphalt = true;
+            }
+            break;
+        }
+
+        if (isAsphalt) {
+          markAsphalt(dx, dy);
+        }
+      }
+    }
+
+    const hasAsphaltNeighbor = (dx: number, dy: number) => {
+      const neighbors = [
+        { x: dx + 1, y: dy },
+        { x: dx - 1, y: dy },
+        { x: dx, y: dy + 1 },
+        { x: dx, y: dy - 1 },
+        { x: dx + 1, y: dy + 1 },
+        { x: dx - 1, y: dy + 1 },
+        { x: dx + 1, y: dy - 1 },
+        { x: dx - 1, y: dy - 1 },
+      ];
+      return neighbors.some(
+        (pos) =>
+          pos.x >= 0 &&
+          pos.y >= 0 &&
+          pos.x < ROAD_SEGMENT_SIZE &&
+          pos.y < ROAD_SEGMENT_SIZE &&
+          asphalt.has(`${pos.x},${pos.y}`)
+      );
+    };
+
+    for (let dy = 0; dy < ROAD_SEGMENT_SIZE; dy++) {
+      for (let dx = 0; dx < ROAD_SEGMENT_SIZE; dx++) {
+        const key = `${dx},${dy}`;
+        let type: TileType = TileType.Grass;
+
+        if (asphalt.has(key)) {
+          type = TileType.Asphalt;
+        } else if (hasAsphaltNeighbor(dx, dy)) {
+          type = TileType.Road;
+        }
+
+        pattern.push({ dx, dy, type });
+      }
+    }
+
+    return pattern;
+  }
 
   for (let dy = 0; dy < ROAD_SEGMENT_SIZE; dy++) {
     for (let dx = 0; dx < ROAD_SEGMENT_SIZE; dx++) {
-      const isEdgeX = dx === 0 || dx === ROAD_SEGMENT_SIZE - 1;
-      const isEdgeY = dy === 0 || dy === ROAD_SEGMENT_SIZE - 1;
       const isCenterX = dx === 1 || dx === 2;
       const isCenterY = dy === 1 || dy === 2;
 
@@ -245,28 +400,28 @@ export function generateRoadPattern(
 
         case RoadSegmentType.DeadEndNorth:
           // Road goes north, dead end at bottom
-          if (isCenterX && (dy < 3)) {
+          if (isCenterX && dy < 3) {
             type = TileType.Asphalt;
           }
           break;
 
         case RoadSegmentType.DeadEndSouth:
           // Road goes south, dead end at top
-          if (isCenterX && (dy > 0)) {
+          if (isCenterX && dy > 0) {
             type = TileType.Asphalt;
           }
           break;
 
         case RoadSegmentType.DeadEndEast:
           // Road goes east, dead end at left
-          if (isCenterY && (dx > 0)) {
+          if (isCenterY && dx > 0) {
             type = TileType.Asphalt;
           }
           break;
 
         case RoadSegmentType.DeadEndWest:
           // Road goes west, dead end at right
-          if (isCenterY && (dx < 3)) {
+          if (isCenterY && dx < 3) {
             type = TileType.Asphalt;
           }
           break;

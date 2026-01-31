@@ -83,10 +83,28 @@ function getSnowTextureKey(x: number, y: number): string {
 export class MainScene extends Phaser.Scene {
   // Depth scaling for stable painter's algorithm ordering
   private readonly DEPTH_Y_MULT = 10000;
+  private readonly VISIBILITY_MASK_SCALE = 0.5;
 
   // Sprite containers
   private tileSprites: Map<string, Phaser.GameObjects.Image> = new Map();
   private buildingSprites: Map<string, Phaser.GameObjects.Image> = new Map();
+  private buildingSliceCounts: Map<string, number> = new Map();
+  private buildingBaseAlpha: Map<string, number> = new Map();
+  private buildingOccluders: Array<{
+    key: string;
+    originX: number;
+    originY: number;
+    footprint: { width: number; height: number };
+    frontDepth: number;
+    frontScreenY: number;
+  }> = [];
+  private visibilityMaskTexture: Phaser.Textures.CanvasTexture | null = null;
+  private visibilityMaskImage: Phaser.GameObjects.Image | null = null;
+  private visibilityMask: Phaser.Display.Masks.BitmapMask | null = null;
+  private visibilityMaskSize: { width: number; height: number } | null = null;
+  private maskedBuildings: Set<string> = new Set();
+  private lastMaskUpdateTime: number = 0;
+  private lastMaskPos: { x: number; y: number } | null = null;
   private glowSprites: Map<string, Phaser.GameObjects.GameObject> = new Map();
   private carSprites: Map<string, Phaser.GameObjects.Sprite> = new Map();
   private characterSprites: Map<string, Phaser.GameObjects.Sprite> = new Map();
@@ -147,6 +165,25 @@ export class MainScene extends Phaser.Scene {
   // Stats display
   private statsText: Phaser.GameObjects.Text | null = null;
   private showStats: boolean = true;
+  // Active tile highlight (roguelike mode)
+  private activeTile: { x: number; y: number } | null = null;
+  private activeTileSprite: Phaser.GameObjects.Graphics | null = null;
+  private previewTiles: Array<{ x: number; y: number; label?: string }> = [];
+  private previewTileGraphics: Phaser.GameObjects.Graphics[] = [];
+  private previewTileLabels: Phaser.GameObjects.Text[] = [];
+  // Roguelike player token
+  private playerTokenCoord: { x: number; y: number } | null = null;
+  private playerTokenSprite: Phaser.GameObjects.Sprite | null = null;
+  private playerTokenTween: Phaser.Tweens.Tween | Phaser.Tweens.Timeline | null =
+    null;
+  private playerTokenFacing: "n" | "s" | "e" | "w" = "s";
+  private encounterMarkers: Array<{
+    x: number;
+    y: number;
+    type: string;
+    kind?: string;
+  }> = [];
+  private encounterMarkerGraphics: Phaser.GameObjects.Graphics | null = null;
 
   // Drag state for painting tiles (snow/tile tools)
   private isDragging: boolean = false;
@@ -185,6 +222,7 @@ export class MainScene extends Phaser.Scene {
     this.load.image("grass", "/Tiles/1x1grass.png");
     this.load.image("road", "/Tiles/1x1square_tile.png");
     this.load.image("asphalt", "/Tiles/1x1asphalt_tile.png");
+    this.load.image("tile", "/Tiles/1x1tile.png");
     this.load.image("snow_1", "/Tiles/1x1snow_tile_1.png");
     this.load.image("snow_2", "/Tiles/1x1snow_tile_2.png");
     this.load.image("snow_3", "/Tiles/1x1snow_tile_3.png");
@@ -245,11 +283,22 @@ export class MainScene extends Phaser.Scene {
       });
     }
 
-    // Initialize empty grid
-    this.initializeGrid();
+    // Initialize empty grid only if React hasn't provided one yet.
+    if (this.grid.length === 0) {
+      this.initializeGrid();
+    }
 
     // Mark scene as ready
     this.isReady = true;
+    if (this.activeTile) {
+      this.renderActiveTile();
+    }
+    if (this.playerTokenCoord) {
+      this.renderPlayerToken();
+    }
+    if (this.encounterMarkers.length > 0) {
+      this.renderEncounterMarkers();
+    }
 
     // Enable input
     this.input.on("pointermove", this.handlePointerMove, this);
@@ -333,6 +382,7 @@ export class MainScene extends Phaser.Scene {
     // Render updated entities
     this.renderCars();
     this.renderCharacters();
+    this.updateBuildingOcclusion();
 
     // Handle dirty grid updates
     if (this.gridDirty) {
@@ -475,7 +525,9 @@ export class MainScene extends Phaser.Scene {
 
   private updateCharacters(): void {
     for (let i = 0; i < this.characters.length; i++) {
-      this.characters[i] = this.updateSingleCharacter(this.characters[i]);
+      const char = this.characters[i];
+      if (char.isStatic) continue;
+      this.characters[i] = this.updateSingleCharacter(char);
     }
   }
 
@@ -1400,6 +1452,10 @@ export class MainScene extends Phaser.Scene {
       }
     }
 
+    if (buildingsToRender.size > 0 || buildingsToRemove.size > 0) {
+      this.refreshBuildingOccluders();
+    }
+
     this.gridDirtyTiles.clear();
   }
 
@@ -1415,7 +1471,7 @@ export class MainScene extends Phaser.Scene {
     } else if (cell.type === TileType.Asphalt) {
       textureKey = "asphalt";
     } else if (cell.type === TileType.Tile) {
-      textureKey = "road";
+      textureKey = "tile";
     } else if (cell.type === TileType.Snow) {
       textureKey = getSnowTextureKey(x, y);
     } else if (cell.type === TileType.Building) {
@@ -1424,10 +1480,9 @@ export class MainScene extends Phaser.Scene {
         const preservesTile =
           building && (building.category === "props" || building.isDecoration);
         if (preservesTile && cell.underlyingTileType) {
-          if (
-            cell.underlyingTileType === TileType.Tile ||
-            cell.underlyingTileType === TileType.Road
-          ) {
+          if (cell.underlyingTileType === TileType.Tile) {
+            textureKey = "tile";
+          } else if (cell.underlyingTileType === TileType.Road) {
             textureKey = "road";
           } else if (cell.underlyingTileType === TileType.Asphalt) {
             textureKey = "asphalt";
@@ -1449,8 +1504,7 @@ export class MainScene extends Phaser.Scene {
 
     // Update or create sprite
     let tileSprite = this.tileSprites.get(key);
-    // Snow tiles are 88x44 (2x size), others are 44x22 - calculate scale accordingly
-    const scale = textureKey.startsWith("snow_") ? 0.5 * 1.02 : 1.02;
+    const scale = this.getTileScale(textureKey);
 
     if (tileSprite) {
       tileSprite.setTexture(textureKey);
@@ -1706,6 +1760,342 @@ export class MainScene extends Phaser.Scene {
   setShowStats(show: boolean): void {
     this.showStats = show;
   }
+  setActiveTile(coord: { x: number; y: number } | null): void {
+    this.activeTile = coord;
+    if (this.isReady) {
+      this.renderActiveTile();
+    }
+  }
+  setPreviewTiles(tiles: Array<{ x: number; y: number; label?: string }>): void {
+    this.previewTiles = tiles;
+    if (this.isReady) {
+      this.renderPreviewTiles();
+    }
+  }
+  setPlayerToken(coord: { x: number; y: number } | null): void {
+    this.playerTokenCoord = coord;
+    if (this.isReady) {
+      this.renderPlayerToken();
+    }
+  }
+  setPlayerFacing(facing: "n" | "s" | "e" | "w"): void {
+    this.playerTokenFacing = facing;
+    if (this.isReady) {
+      this.renderPlayerToken();
+    }
+  }
+  setEncounterMarkers(
+    markers: Array<{ x: number; y: number; type: string; kind?: string }>
+  ): void {
+    this.encounterMarkers = markers;
+    if (this.isReady) {
+      this.renderEncounterMarkers();
+    }
+  }
+  setStaticCharacters(characters: Character[]): void {
+    const prevStaticIds = new Set(
+      this.characters.filter((char) => char.isStatic).map((char) => char.id)
+    );
+    prevStaticIds.forEach((id) => {
+      const sprite = this.characterSprites.get(id);
+      if (sprite) {
+        sprite.destroy();
+        this.characterSprites.delete(id);
+      }
+    });
+    const moving = this.characters.filter((char) => !char.isStatic);
+    const staticChars = characters.map((char) => ({ ...char, isStatic: true }));
+    this.characters = [...moving, ...staticChars];
+    if (this.isReady) {
+      this.renderCharacters();
+    }
+  }
+  animatePassengerTransfers(
+    transfers: Array<{
+      from: { x: number; y: number };
+      to: { x: number; y: number };
+      characterType: CharacterType;
+    }>
+  ): void {
+    if (!this.isReady || transfers.length === 0) return;
+    transfers.forEach((transfer) => {
+      const dx = transfer.to.x - transfer.from.x;
+      const dy = transfer.to.y - transfer.from.y;
+      const direction =
+        Math.abs(dx) >= Math.abs(dy)
+          ? dx >= 0
+            ? Direction.Right
+            : Direction.Left
+          : dy >= 0
+            ? Direction.Down
+            : Direction.Up;
+      const textureKey = this.getCharacterTextureKey(
+        transfer.characterType,
+        direction
+      );
+      const startPos = this.gridToScreen(transfer.from.x, transfer.from.y);
+      const endPos = this.gridToScreen(transfer.to.x, transfer.to.y);
+      const startY = startPos.y + TILE_HEIGHT / 2;
+      const endY = endPos.y + TILE_HEIGHT / 2;
+
+      let sprite: Phaser.GameObjects.Sprite;
+      if (this.gifsLoaded && this.textures.exists(textureKey)) {
+        sprite = this.add.sprite(startPos.x, startY, textureKey, 0);
+        playGifAnimation(sprite, textureKey);
+      } else {
+        sprite = this.add.sprite(startPos.x, startY, "__DEFAULT");
+        sprite.setVisible(false);
+      }
+      sprite.setOrigin(0.5, 1);
+      sprite.setDepth(this.depthFromSortPoint(startPos.x, startY, 0.2));
+
+      const distance = Math.max(0.1, Math.hypot(dx, dy));
+      const duration = 220 + distance * 160;
+      this.tweens.add({
+        targets: sprite,
+        x: endPos.x,
+        y: endY,
+        duration,
+        ease: "Linear",
+        onUpdate: () => {
+          sprite.setDepth(this.depthFromSortPoint(sprite.x, sprite.y, 0.2));
+        },
+        onComplete: () => {
+          sprite.destroy();
+        },
+      });
+    });
+  }
+  centerCameraOn(coord: { x: number; y: number }): void {
+    if (!this.isReady) return;
+    this.centerOnTile(coord);
+  }
+
+  private renderActiveTile(): void {
+    if (!this.activeTileSprite) {
+      this.activeTileSprite = this.add.graphics();
+    }
+    this.activeTileSprite.clear();
+
+    if (!this.activeTile) {
+      return;
+    }
+
+    const { x, y } = this.activeTile;
+    if (x < 0 || x >= GRID_WIDTH || y < 0 || y >= GRID_HEIGHT) {
+      return;
+    }
+
+    const screenPos = this.gridToScreen(x, y);
+    const centerY = screenPos.y + TILE_HEIGHT / 2;
+    this.activeTileSprite.lineStyle(2, 0xffd54f, 0.9);
+    this.activeTileSprite.fillStyle(0xffd54f, 0.25);
+    this.activeTileSprite.beginPath();
+    this.activeTileSprite.moveTo(screenPos.x, screenPos.y);
+    this.activeTileSprite.lineTo(
+      screenPos.x + TILE_WIDTH / 2,
+      screenPos.y + TILE_HEIGHT / 2
+    );
+    this.activeTileSprite.lineTo(screenPos.x, screenPos.y + TILE_HEIGHT);
+    this.activeTileSprite.lineTo(
+      screenPos.x - TILE_WIDTH / 2,
+      screenPos.y + TILE_HEIGHT / 2
+    );
+    this.activeTileSprite.closePath();
+    this.activeTileSprite.fillPath();
+    this.activeTileSprite.strokePath();
+    // Render above tiles but below sprites like the player token.
+    this.activeTileSprite.setDepth(
+      this.depthFromSortPoint(screenPos.x, centerY, 0.02)
+    );
+  }
+
+  private renderPreviewTiles(): void {
+    this.previewTileGraphics.forEach((graphic) => graphic.destroy());
+    this.previewTileGraphics = [];
+    this.previewTileLabels.forEach((label) => label.destroy());
+    this.previewTileLabels = [];
+
+    if (!this.previewTiles || this.previewTiles.length === 0) {
+      return;
+    }
+
+    for (const tile of this.previewTiles) {
+      const { x, y, label } = tile;
+      if (x < 0 || x >= GRID_WIDTH || y < 0 || y >= GRID_HEIGHT) {
+        continue;
+      }
+      const screenPos = this.gridToScreen(x, y);
+      const centerY = screenPos.y + TILE_HEIGHT / 2;
+      const graphic = this.add.graphics();
+      graphic.lineStyle(2, 0x4fc3f7, 0.95);
+      graphic.fillStyle(0x4fc3f7, 0.2);
+      graphic.beginPath();
+      graphic.moveTo(screenPos.x, screenPos.y);
+      graphic.lineTo(
+        screenPos.x + TILE_WIDTH / 2,
+        screenPos.y + TILE_HEIGHT / 2
+      );
+      graphic.lineTo(screenPos.x, screenPos.y + TILE_HEIGHT);
+      graphic.lineTo(
+        screenPos.x - TILE_WIDTH / 2,
+        screenPos.y + TILE_HEIGHT / 2
+      );
+      graphic.closePath();
+      graphic.fillPath();
+      graphic.strokePath();
+      graphic.setDepth(this.depthFromSortPoint(screenPos.x, centerY, 0.04));
+      this.previewTileGraphics.push(graphic);
+
+      if (label) {
+        const text = this.add.text(
+          screenPos.x,
+          centerY - 6,
+          label,
+          {
+            fontSize: "12px",
+            color: "#0b0f14",
+            fontStyle: "bold",
+          }
+        );
+        text.setOrigin(0.5, 0.5);
+        text.setDepth(this.depthFromSortPoint(screenPos.x, centerY, 0.06));
+        this.previewTileLabels.push(text);
+      }
+    }
+  }
+
+  private centerOnTile(coord: { x: number; y: number }): void {
+    const camera = this.cameras.main;
+    const screenPos = this.gridToScreen(coord.x, coord.y);
+    const groundY = screenPos.y + TILE_HEIGHT / 2;
+    camera.centerOn(screenPos.x, groundY);
+    camera.scrollX = Math.round(camera.scrollX);
+    camera.scrollY = Math.round(camera.scrollY);
+    this.baseScrollX = camera.scrollX;
+    this.baseScrollY = camera.scrollY;
+  }
+
+  private renderPlayerToken(): void {
+    if (!this.playerTokenCoord) {
+      if (this.playerTokenSprite) {
+        this.playerTokenSprite.setVisible(false);
+      }
+      return;
+    }
+
+    const { x, y } = this.playerTokenCoord;
+    if (x < 0 || x >= GRID_WIDTH || y < 0 || y >= GRID_HEIGHT) {
+      return;
+    }
+
+    const screenPos = this.gridToScreen(x + 0.5, y + 0.5);
+    const groundY = screenPos.y + TILE_HEIGHT / 2;
+    const base = this.textures.exists("taxi_s") ? "taxi" : "jeep";
+    const textureKey = `${base}_${this.playerTokenFacing}`;
+
+    if (!this.playerTokenSprite) {
+      this.playerTokenSprite = this.add.sprite(
+        screenPos.x,
+        groundY,
+        textureKey
+      );
+      this.playerTokenSprite.setOrigin(0.5, 1);
+    } else {
+      this.playerTokenSprite.setPosition(screenPos.x, groundY);
+      this.playerTokenSprite.setTexture(textureKey);
+      this.playerTokenSprite.setOrigin(0.5, 1);
+    }
+
+    this.playerTokenSprite.setVisible(true);
+    this.playerTokenSprite.setDepth(
+      this.depthFromSortPoint(screenPos.x, groundY, 0.15)
+    );
+  }
+
+  animatePlayerToken(
+    path: Array<{ x: number; y: number }>,
+    stepDuration: number = 220,
+    onComplete?: () => void,
+    onStep?: (coord: { x: number; y: number }, index: number) => void
+  ): void {
+    if (!path || path.length < 2) {
+      onComplete?.();
+      return;
+    }
+
+    if (this.playerTokenTween) {
+      this.playerTokenTween.stop();
+      this.playerTokenTween = null;
+    }
+
+    const [start] = path;
+    this.playerTokenCoord = start;
+    this.renderPlayerToken();
+
+    const sprite = this.playerTokenSprite;
+    if (!sprite) {
+      onComplete?.();
+      return;
+    }
+
+    const getDirectionalTexture = (dx: number, dy: number): string => {
+      const base = this.textures.exists("taxi_s") ? "taxi" : "jeep";
+      if (Math.abs(dx) >= Math.abs(dy)) {
+        return dx >= 0 ? `${base}_e` : `${base}_w`;
+      }
+      return dy >= 0 ? `${base}_s` : `${base}_n`;
+    };
+
+    const moveStep = (index: number) => {
+      if (index >= path.length) {
+        this.playerTokenCoord = path[path.length - 1];
+        this.renderPlayerToken();
+        onComplete?.();
+        return;
+      }
+
+      const from = path[index - 1];
+      const to = path[index];
+      const dx = to.x - from.x;
+      const dy = to.y - from.y;
+      const textureKey = getDirectionalTexture(dx, dy);
+      const facing = textureKey.endsWith("_n")
+        ? "n"
+        : textureKey.endsWith("_e")
+          ? "e"
+          : textureKey.endsWith("_w")
+            ? "w"
+            : "s";
+      const screenPos = this.gridToScreen(to.x + 0.5, to.y + 0.5);
+      const groundY = screenPos.y + TILE_HEIGHT / 2;
+
+      this.playerTokenTween = this.tweens.add({
+        targets: sprite,
+        x: screenPos.x,
+        y: groundY,
+        duration: stepDuration,
+        ease: "Linear",
+        onStart: () => {
+          this.playerTokenFacing = facing;
+          sprite.setTexture(textureKey);
+          sprite.setVisible(true);
+          sprite.setOrigin(0.5, 1);
+          onStep?.(to, index);
+        },
+        onUpdate: () => {
+          sprite.setDepth(this.depthFromSortPoint(sprite.x, sprite.y, 0.15));
+        },
+        onComplete: () => {
+          this.playerTokenCoord = to;
+          this.playerTokenFacing = facing;
+          moveStep(index + 1);
+        },
+      });
+    };
+
+    moveStep(1);
+  }
 
   // ============================================
   // RENDERING
@@ -1763,12 +2153,75 @@ export class MainScene extends Phaser.Scene {
     this.pathOverlaySprites = graphics;
   }
 
+  private renderEncounterMarkers(): void {
+    if (!this.encounterMarkerGraphics) {
+      this.encounterMarkerGraphics = this.add.graphics();
+    }
+    this.encounterMarkerGraphics.clear();
+    if (!this.encounterMarkers || this.encounterMarkers.length === 0) {
+      return;
+    }
+
+    const colorFor = (type: string, kind?: string): number | null => {
+      if (kind === "start") return 0x7efc94;
+      if (kind === "junction") return 0xffd166;
+      switch (type) {
+        case "battle":
+          return 0xff5d5d;
+        case "shop":
+          return 0x7aa7ff;
+        case "event":
+          return 0xffd166;
+        case "minigame":
+          return 0xc77dff;
+        default:
+          return null;
+      }
+    };
+
+    const size = 6;
+    for (const marker of this.encounterMarkers) {
+      const color = colorFor(marker.type, marker.kind);
+      if (color === null) continue;
+      const screenPos = this.gridToScreen(marker.x, marker.y);
+      const centerX = screenPos.x;
+      const centerY = screenPos.y + TILE_HEIGHT / 2;
+
+      this.encounterMarkerGraphics.fillStyle(color, 0.9);
+      this.encounterMarkerGraphics.lineStyle(1, 0x1f1f1f, 0.6);
+      this.encounterMarkerGraphics.beginPath();
+      this.encounterMarkerGraphics.moveTo(centerX, centerY - size);
+      this.encounterMarkerGraphics.lineTo(centerX + size, centerY);
+      this.encounterMarkerGraphics.lineTo(centerX, centerY + size);
+      this.encounterMarkerGraphics.lineTo(centerX - size, centerY);
+      this.encounterMarkerGraphics.closePath();
+      this.encounterMarkerGraphics.fillPath();
+      this.encounterMarkerGraphics.strokePath();
+    }
+    this.encounterMarkerGraphics.setDepth(40_000_000);
+  }
+
+  private getTileScale(textureKey: string): number {
+    const texture = this.textures.get(textureKey);
+    const sourceImage = texture?.getSourceImage?.();
+    let width = 0;
+    if (Array.isArray(sourceImage)) {
+      width = sourceImage[0]?.width ?? 0;
+    } else if (sourceImage && "width" in sourceImage) {
+      width = (sourceImage as { width?: number }).width ?? 0;
+    }
+    const isDoubleSize = width >= TILE_WIDTH * 2 - 1;
+    return isDoubleSize ? 0.5 : 1.0;
+  }
+
   private renderGrid(): void {
     // Initial full render
     this.tileSprites.forEach((sprite) => sprite.destroy());
     this.tileSprites.clear();
     this.buildingSprites.forEach((sprite) => sprite.destroy());
     this.buildingSprites.clear();
+    this.buildingSliceCounts.clear();
+    this.buildingBaseAlpha.clear();
     this.glowSprites.forEach((sprite) => sprite.destroy());
     this.glowSprites.clear();
 
@@ -1787,7 +2240,7 @@ export class MainScene extends Phaser.Scene {
         } else if (cell.type === TileType.Asphalt) {
           textureKey = "asphalt";
         } else if (cell.type === TileType.Tile) {
-          textureKey = "road";
+          textureKey = "tile";
         } else if (cell.type === TileType.Snow) {
           textureKey = getSnowTextureKey(x, y);
         } else if (cell.type === TileType.Building) {
@@ -1798,7 +2251,7 @@ export class MainScene extends Phaser.Scene {
               (building.category === "props" || building.isDecoration);
             if (preservesTile && cell.underlyingTileType) {
               if (cell.underlyingTileType === TileType.Tile) {
-                textureKey = "road";
+                textureKey = "tile";
               } else if (cell.underlyingTileType === TileType.Road) {
                 textureKey = "road";
               } else if (cell.underlyingTileType === TileType.Asphalt) {
@@ -1820,8 +2273,7 @@ export class MainScene extends Phaser.Scene {
 
         const tileSprite = this.add.image(screenPos.x, screenPos.y, textureKey);
         tileSprite.setOrigin(0.5, 0);
-        // Snow tiles are 88x44 (2x size), others are 44x22
-        tileSprite.setScale(textureKey.startsWith("snow_") ? 0.5 * 1.02 : 1.02);
+        tileSprite.setScale(this.getTileScale(textureKey));
         tileSprite.setDepth(
           this.depthFromSortPoint(screenPos.x, screenPos.y, 0)
         );
@@ -1836,6 +2288,251 @@ export class MainScene extends Phaser.Scene {
         }
       }
     }
+    this.refreshBuildingOccluders();
+  }
+
+  private refreshBuildingOccluders(): void {
+    const occluders: Array<{
+      key: string;
+      originX: number;
+      originY: number;
+      footprint: { width: number; height: number };
+      frontDepth: number;
+      frontScreenY: number;
+    }> = [];
+
+    for (let y = 0; y < GRID_HEIGHT; y++) {
+      for (let x = 0; x < GRID_WIDTH; x++) {
+        const cell = this.grid[y]?.[x];
+        if (!cell || !cell.isOrigin || cell.type !== TileType.Building || !cell.buildingId) {
+          continue;
+        }
+        const building = getBuilding(cell.buildingId);
+        if (!building) continue;
+        const footprint = getBuildingFootprint(building, cell.buildingOrientation);
+        const frontX = x + footprint.width - 1;
+        const frontY = y + footprint.height - 1;
+        const frontScreen = this.gridToScreen(frontX, frontY);
+        const frontGroundY = frontScreen.y + TILE_HEIGHT / 2;
+        const frontDepth = this.depthFromSortPoint(
+          frontScreen.x,
+          frontGroundY,
+          0.05
+        );
+        occluders.push({
+          key: `building_${x},${y}`,
+          originX: x,
+          originY: y,
+          footprint,
+          frontDepth,
+          frontScreenY: frontGroundY,
+        });
+      }
+    }
+
+    this.buildingOccluders = occluders;
+  }
+
+  private setBuildingAlpha(buildingKey: string, alpha: number): void {
+    const count = this.buildingSliceCounts.get(buildingKey);
+    const main = this.buildingSprites.get(buildingKey);
+    if (main) {
+      main.setAlpha(alpha);
+    }
+    if (!count) return;
+    for (let i = 1; i < count; i++) {
+      const slice = this.buildingSprites.get(`${buildingKey}_s${i}`);
+      if (slice) {
+        slice.setAlpha(alpha);
+      }
+    }
+  }
+
+  private setBuildingMask(
+    buildingKey: string,
+    mask: Phaser.Display.Masks.BitmapMask | null
+  ): void {
+    const count = this.buildingSliceCounts.get(buildingKey);
+    const main = this.buildingSprites.get(buildingKey);
+    if (main) {
+      if (mask) {
+        main.setMask(mask);
+      } else {
+        main.clearMask();
+      }
+    }
+    if (!count) return;
+    for (let i = 1; i < count; i++) {
+      const slice = this.buildingSprites.get(`${buildingKey}_s${i}`);
+      if (slice) {
+        if (mask) {
+          slice.setMask(mask);
+        } else {
+          slice.clearMask();
+        }
+      }
+    }
+  }
+
+  private ensureVisibilityMask(): void {
+    const camera = this.cameras.main;
+    const scale = this.VISIBILITY_MASK_SCALE;
+    const width = Math.max(1, Math.ceil(camera.width * scale));
+    const height = Math.max(1, Math.ceil(camera.height * scale));
+    if (
+      this.visibilityMaskTexture &&
+      this.visibilityMaskSize &&
+      this.visibilityMaskSize.width === width &&
+      this.visibilityMaskSize.height === height
+    ) {
+      if (this.visibilityMaskImage) {
+        this.visibilityMaskImage.setScale(1 / (camera.zoom * scale));
+      }
+      return;
+    }
+
+    const key = "visibility-mask";
+    if (this.visibilityMaskTexture) {
+      this.textures.remove(key);
+    }
+    const texture = this.textures.createCanvas(key, width, height);
+    if (!texture) return;
+    this.visibilityMaskTexture = texture;
+    this.visibilityMaskSize = { width, height };
+
+    if (this.visibilityMaskImage) {
+      this.visibilityMaskImage.destroy();
+    }
+    const maskImage = this.add.image(0, 0, key);
+    maskImage.setOrigin(0, 0);
+    maskImage.setScrollFactor(0);
+    maskImage.setDepth(-999_999);
+    maskImage.setScale(1 / (camera.zoom * scale));
+    this.cameras.main.ignore(maskImage);
+    this.visibilityMaskImage = maskImage;
+
+    this.visibilityMask = new Phaser.Display.Masks.BitmapMask(this, maskImage);
+    this.visibilityMask.invertAlpha = false;
+  }
+
+  private updateVisibilityMask(
+    playerScreen: { x: number; y: number },
+    radius: number
+  ): void {
+    if (!this.visibilityMaskTexture) return;
+    const ctx = this.visibilityMaskTexture.getContext();
+    const width = this.visibilityMaskTexture.width;
+    const height = this.visibilityMaskTexture.height;
+    const scale = this.VISIBILITY_MASK_SCALE;
+    const sx = playerScreen.x * scale;
+    const sy = playerScreen.y * scale;
+    const scaledRadius = radius * scale;
+    const innerRadius = scaledRadius * 0.55;
+
+    ctx.globalCompositeOperation = "source-over";
+    ctx.clearRect(0, 0, width, height);
+    const minAlpha = 0.08;
+    const gradient = ctx.createRadialGradient(
+      sx,
+      sy,
+      innerRadius,
+      sx,
+      sy,
+      scaledRadius
+    );
+    gradient.addColorStop(0, `rgba(255,255,255,${minAlpha})`);
+    gradient.addColorStop(1, "rgba(255,255,255,1)");
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, width, height);
+
+    this.visibilityMaskTexture.refresh();
+  }
+
+  private updateBuildingOcclusion(): void {
+    const player =
+      this.playerTokenCoord ??
+      (this.playerCar ? { x: this.playerCar.x, y: this.playerCar.y } : null);   
+    if (!player || this.buildingOccluders.length === 0) {
+      return;
+    }
+
+    const px = this.playerTokenCoord ? player.x + 0.5 : player.x;
+    const py = this.playerTokenCoord ? player.y + 0.5 : player.y;
+    const camera = this.cameras.main;
+    const playerWorldX = this.playerTokenSprite
+      ? this.playerTokenSprite.x
+      : this.gridToScreen(px, py).x;
+    const playerWorldY = this.playerTokenSprite
+      ? this.playerTokenSprite.y
+      : this.gridToScreen(px, py).y + TILE_HEIGHT / 2;
+    const playerScreen = {
+      x: (playerWorldX - camera.scrollX) * camera.zoom,
+      y: (playerWorldY - camera.scrollY) * camera.zoom,
+    };
+    const tileDiag = Math.hypot(TILE_WIDTH / 2, TILE_HEIGHT / 2);
+    const radiusWorld = tileDiag * 6;
+    const maxDistWorld = radiusWorld + tileDiag * 2;
+    const maxDistSq = maxDistWorld * maxDistWorld;
+
+    const playerDepth = this.depthFromSortPoint(
+      playerWorldX,
+      playerWorldY,
+      0.15
+    );
+
+    const now = this.time?.now ?? performance.now();
+    const movedSinceLastMask =
+      !this.lastMaskPos ||
+      Math.hypot(
+        playerScreen.x - this.lastMaskPos.x,
+        playerScreen.y - this.lastMaskPos.y
+      ) > 6;
+    const shouldUpdateMask = movedSinceLastMask || now - this.lastMaskUpdateTime > 120;
+    if (shouldUpdateMask) {
+      this.ensureVisibilityMask();
+      const radiusScreen = radiusWorld * camera.zoom;
+      this.updateVisibilityMask(playerScreen, radiusScreen);
+      this.lastMaskUpdateTime = now;
+      this.lastMaskPos = { x: playerScreen.x, y: playerScreen.y };
+    }
+
+    const activeMask = this.visibilityMask;
+    const nextMasked = new Set<string>();
+
+    for (const occluder of this.buildingOccluders) {
+      const { key, frontDepth, frontScreenY, originX, originY, footprint } =
+        occluder;
+      const maxX = originX + footprint.width - 1;
+      const maxY = originY + footprint.height - 1;
+      const clampX = Math.max(originX, Math.min(px, maxX));
+      const clampY = Math.max(originY, Math.min(py, maxY));
+      const clampScreen = this.gridToScreen(clampX, clampY);
+      const clampWorldX = clampScreen.x;
+      const clampWorldY = clampScreen.y + TILE_HEIGHT / 2;
+      const dx = playerWorldX - clampWorldX;
+      const dy = playerWorldY - clampWorldY;
+      if (dx * dx + dy * dy > maxDistSq) {
+        continue;
+      }
+      const inFrontByScreen = frontScreenY >= playerWorldY + 1;
+      const inFront = inFrontByScreen;
+      const baseAlpha = this.buildingBaseAlpha.get(key) ?? 1;
+      this.setBuildingAlpha(key, baseAlpha);
+      if (activeMask && inFront) {
+        this.setBuildingMask(key, activeMask);
+        nextMasked.add(key);
+      } else {
+        this.setBuildingMask(key, null);
+      }
+    }
+
+    this.maskedBuildings.forEach((key) => {
+      if (nextMasked.has(key)) return;
+      const baseAlpha = this.buildingBaseAlpha.get(key) ?? 1;
+      this.setBuildingAlpha(key, baseAlpha);
+      this.setBuildingMask(key, null);
+    });
+    this.maskedBuildings = nextMasked;
   }
 
   // Remove a building and all its vertical slices (see renderBuilding for slice docs)
@@ -1866,6 +2563,8 @@ export class MainScene extends Phaser.Scene {
       glow.destroy();
       this.glowSprites.delete(buildingKey);
     }
+    this.buildingSliceCounts.delete(buildingKey);
+    this.buildingBaseAlpha.delete(buildingKey);
   }
 
   private renderBuilding(
@@ -1902,6 +2601,10 @@ export class MainScene extends Phaser.Scene {
     if (buildingId === "flower-bush") {
       tint = 0xbbddbb;
     }
+    const fadeAlpha = this.shouldFadeBuilding(originX, originY, footprint)
+      ? 0.7
+      : 1;
+    this.buildingBaseAlpha.set(key, fadeAlpha);
 
     // ========================================================================
     // DEPTH LAYER SYSTEM - Layer offsets for correct render ordering
@@ -2030,6 +2733,7 @@ export class MainScene extends Phaser.Scene {
       if (tint !== null) {
         slice.setTint(tint);
       }
+      slice.setAlpha(fadeAlpha);
 
       // Depth: For extended decorations (like trees), use uniform footprint-based depth
       // to prevent clipping. For regular buildings, calculate per-slice depth.
@@ -2071,6 +2775,7 @@ export class MainScene extends Phaser.Scene {
       if (tint !== null) {
         slice.setTint(tint);
       }
+      slice.setAlpha(fadeAlpha);
 
       // Depth: For extended decorations (like trees), use uniform footprint-based depth
       // to prevent clipping. For regular buildings, calculate per-slice depth.
@@ -2095,10 +2800,46 @@ export class MainScene extends Phaser.Scene {
       sliceIndex++;
     }
 
+    this.buildingSliceCounts.set(key, sliceIndex);
+
     // Add glow effect for christmas lamps
     if (buildingId === "christmas-lamp") {
       this.addLampGlow(key, screenPos.x, screenPos.y);
     }
+  }
+
+  private shouldFadeBuilding(
+    originX: number,
+    originY: number,
+    footprint: { width: number; height: number }
+  ): boolean {
+    const isRoad = (x: number, y: number) => {
+      const cell = this.grid[y]?.[x];
+      return (
+        cell?.type === TileType.Road || cell?.type === TileType.Asphalt
+      );
+    };
+
+    // Fade when a road sits behind the building (north or west edge).
+    const northY = originY - 1;
+    if (northY >= 0) {
+      for (let dx = 0; dx < footprint.width; dx += 1) {
+        if (isRoad(originX + dx, northY)) {
+          return true;
+        }
+      }
+    }
+
+    const westX = originX - 1;
+    if (westX >= 0) {
+      for (let dy = 0; dy < footprint.height; dy += 1) {
+        if (isRoad(westX, originY + dy)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
   }
 
   private addLampGlow(key: string, x: number, tileY: number): void {
@@ -2782,9 +3523,9 @@ export class MainScene extends Phaser.Scene {
               previewedTiles.add(`${tx},${ty}`);
               const screenPos = this.gridToScreen(tx, ty);
               let textureKey = "grass";
-              if (cellType === TileType.Asphalt) textureKey = "asphalt";
-              else if (cellType === TileType.Road || cellType === TileType.Tile)
-                textureKey = "road";
+              if (cellType === TileType.Asphalt) textureKey = "asphalt";        
+              else if (cellType === TileType.Tile) textureKey = "tile";
+              else if (cellType === TileType.Road) textureKey = "road";
               else if (cellType === TileType.Snow)
                 textureKey = getSnowTextureKey(tx, ty);
               const preview = this.add.image(
@@ -2793,8 +3534,7 @@ export class MainScene extends Phaser.Scene {
                 textureKey
               );
               preview.setOrigin(0.5, 0);
-              // Snow tiles are 88x44, need to halve
-              if (textureKey.startsWith("snow_")) preview.setScale(0.5);
+              preview.setScale(this.getTileScale(textureKey));
               preview.setAlpha(0.7);
               preview.setTint(0xff0000);
               preview.setDepth(
@@ -2808,3 +3548,8 @@ export class MainScene extends Phaser.Scene {
     }
   }
 }
+
+
+
+
+
