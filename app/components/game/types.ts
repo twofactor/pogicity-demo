@@ -66,6 +66,7 @@ export interface Character {
   direction: Direction;
   speed: number;
   characterType: CharacterType;
+  isStatic?: boolean;
 }
 
 export enum CarType {
@@ -83,8 +84,8 @@ export interface Car {
   carType: CarType;
 }
 
-export const GRID_WIDTH = 48;
-export const GRID_HEIGHT = 48;
+export const GRID_WIDTH = 80;
+export const GRID_HEIGHT = 80;
 
 export const CAR_SPEED = 0.05;
 
