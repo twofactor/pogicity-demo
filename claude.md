@@ -13,6 +13,7 @@ Play a system ping sound (`afplay /System/Library/Sounds/Ping.aiff`) when:
 - **Game Engine:** Phaser 3.90 (loaded dynamically, no SSR)
 - **Styling:** Tailwind CSS 4 + custom RCT1-themed CSS
 - **GIF Support:** gifuct-js for character animations
+- **3D:** Three.js for the standalone `/chair` model viewer
 
 ## Commands
 
@@ -26,7 +27,12 @@ npm run lint    # ESLint
 
 ```
 /app
+  /chair
+    page.tsx         # Route for the Three.js chair viewer
   /components
+    /chair
+      buildChair.ts  # Procedural Three.js chair model (pure three, no React)
+      ChairScene.tsx # Client-only renderer, lights, orbit controls
     /game
       /phaser        # Phaser game engine code
         MainScene.ts   # Core game logic, rendering, entities
